@@ -49,6 +49,7 @@ var _awaiting_token: bool = false
 var _token_refresh_at_msec: int = -1
 var _has_connected: bool = false
 var _resubscribing: bool = false
+var _refusal_reason: String = ""
 
 enum { STATE_IDLE, STATE_CONNECTING, STATE_CONNECTED }
 
@@ -101,6 +102,7 @@ func connect_async() -> Dictionary:
 
 	var ws_url := worker_url.replace("https://", "wss://").replace("http://", "ws://") \
 		+ "/socket.io/?EIO=4&transport=websocket"
+	_refusal_reason = ""
 	_ws = WebSocketPeer.new()
 	var err := _ws.connect_to_url(ws_url)
 	if err != OK:
@@ -116,6 +118,8 @@ func connect_async() -> Dictionary:
 		await get_tree().process_frame
 	if _state == STATE_CONNECTED:
 		return {}
+	if not _refusal_reason.is_empty():
+		return {"error": _refusal_reason}
 	return {"error": "connection refused"}
 
 
@@ -199,9 +203,13 @@ func _process(_delta: float) -> void:
 	_ws.poll()
 	match _ws.get_ready_state():
 		WebSocketPeer.STATE_OPEN:
-			while _ws.get_available_packet_count() > 0:
-				var packet := _ws.get_packet()
-				if _ws.was_string_packet():
+			# A frame can tear the socket down (a refused token, or a handler
+			# that calls disconnect_client()), so stop once _ws is no longer
+			# the socket this loop started on.
+			var ws := _ws
+			while _ws == ws and ws.get_available_packet_count() > 0:
+				var packet := ws.get_packet()
+				if ws.was_string_packet():
 					_handle_frame(packet.get_string_from_utf8())
 		WebSocketPeer.STATE_CLOSED:
 			var code := _ws.get_close_code()
@@ -233,6 +241,8 @@ func _handle_frame(frame: String) -> void:
 		return
 	if frame.begins_with("44"):
 		var detail := frame.substr(2)
+		var parsed: Variant = JSON.parse_string(detail)
+		_refusal_reason = str(parsed.get("message", detail)) if typeof(parsed) == TYPE_DICTIONARY else detail
 		_teardown_socket()
 		_state = STATE_IDLE
 		connection_error.emit("authentication refused: %s" % detail)

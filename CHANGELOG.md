@@ -45,3 +45,11 @@ can share a room.
   socket's close is now completed first.
 - tests/js_parity_regression.gd (keyless, no user_id) and tests/js_peer.js
   (a JS 2.0.2 client in the same room).
+
+## 2.0.1 — 2026-11-01
+
+- A refused token no longer raises a script error: the receive loop stops
+  when a frame tears the socket down.
+- `connect_async()` returns the server's refusal reason (for example
+  `{"error": "Invalid or expired token"}`) instead of `"connection refused"`,
+  as the JS SDK does.

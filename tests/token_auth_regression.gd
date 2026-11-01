@@ -1,5 +1,6 @@
 extends SceneTree
-## Keyless token-path regression: no API key anywhere. Two players each
+## Keyless token-path regression: no API key anywhere. A refused token must
+## come back as the server's reason. Two players each
 ## exchange their own game JWT at the platform token front door via the SDK's
 ## token_provider and connect on minted tokens; cross-connection delivery is
 ## proven between them. (Minted tokens are scoped to the issuing game, so the
@@ -34,6 +35,19 @@ func _run() -> void:
 
 	var suffix := str(Time.get_ticks_msec() % 100000)
 	var channel_name := "godot-token-%s" % suffix
+
+	# ── a refused token returns the server's reason (no script error) ──
+	var refused := OddSocketsClient.new()
+	refused.initialize(OddSocketsConfig.new())
+	root.add_child(refused)
+	refused.token_provider = func() -> Dictionary:
+		return {"token": "rt.not-a-real-token", "expires_at": "2099-01-01T00:00:00Z"}
+	var refusal: Dictionary = await refused.connect_async()
+	_check(str(refusal.get("error", "")).contains("Invalid or expired token"),
+		"refused token returns the server's reason", str(refusal))
+	for i in 10:
+		await process_frame
+	refused.queue_free()
 
 	# ── player JWTs from the game backend (one per client) ──
 	var guest: Dictionary = await _post_json(guest_url, {"deviceId": "godot-sdk-dogfood-%s" % suffix}, [])
