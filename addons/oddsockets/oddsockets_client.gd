@@ -28,6 +28,7 @@ signal reconnected
 signal token_requested
 
 const DEFAULT_MANAGER_URL := "https://connect.oddsockets.tyga.network"
+const RESUBSCRIBE_ATTEMPTS := 3
 
 ## Optional token source: a Callable returning
 ## `{ "token": String, "expires_at": String }` (it may await internally).
@@ -50,6 +51,14 @@ var _token_refresh_at_msec: int = -1
 var _has_connected: bool = false
 var _resubscribing: bool = false
 var _refusal_reason: String = ""
+# Engine.IO liveness: the server pings every pingInterval and gives up after
+# pingTimeout. No frame for longer than both means the path is dead even if no
+# close ever arrives (BUG-2026-1203-0022). -1 until the open packet says.
+var _ping_window_msec: int = -1
+var _last_frame_msec: int = 0
+# Test hook: a socket held here is never polled, which is what a dead network
+# path looks like from the client (no frames, no close). Tests only.
+var _test_stalled_ws: WebSocketPeer = null
 
 enum { STATE_IDLE, STATE_CONNECTING, STATE_CONNECTED }
 
@@ -104,6 +113,8 @@ func connect_async() -> Dictionary:
 		+ "/socket.io/?EIO=4&transport=websocket"
 	_refusal_reason = ""
 	_ws = WebSocketPeer.new()
+	_ping_window_msec = -1
+	_last_frame_msec = Time.get_ticks_msec()
 	var err := _ws.connect_to_url(ws_url)
 	if err != OK:
 		return _fail_connect("websocket connect failed: %s" % error_string(err))
@@ -200,6 +211,11 @@ func request_async(send_event: String, payload: Dictionary, success_event: Strin
 func _process(_delta: float) -> void:
 	if _ws == null:
 		return
+	if _ping_window_msec > 0 and Time.get_ticks_msec() - _last_frame_msec > _ping_window_msec:
+		_on_socket_lost(-1, "ping timeout: no frame from the server in %d ms" % _ping_window_msec)
+		return
+	if _ws == _test_stalled_ws:
+		return
 	_ws.poll()
 	match _ws.get_ready_state():
 		WebSocketPeer.STATE_OPEN:
@@ -209,19 +225,37 @@ func _process(_delta: float) -> void:
 			var ws := _ws
 			while _ws == ws and ws.get_available_packet_count() > 0:
 				var packet := ws.get_packet()
+				_last_frame_msec = Time.get_ticks_msec()
 				if ws.was_string_packet():
 					_handle_frame(packet.get_string_from_utf8())
 		WebSocketPeer.STATE_CLOSED:
-			var code := _ws.get_close_code()
-			var reason := _ws.get_close_reason()
-			_ws = null
-			var was_connected := _state == STATE_CONNECTED
-			_state = STATE_IDLE
-			if was_connected:
-				disconnected.emit(code, reason)
-			if not _intentional_close and _config != null and _config.auto_reconnect and was_connected:
-				_attempt_reconnect()
+			_on_socket_lost(_ws.get_close_code(), _ws.get_close_reason())
 	_maybe_refresh_token()
+
+
+# The socket is gone: closed by either side, or silent past the ping window.
+# Requests still waiting on it can never be answered, so fail them now rather
+# than let one catch a reply meant for the next socket.
+func _on_socket_lost(code: int, reason: String) -> void:
+	var dead := _ws
+	_ws = null
+	_ping_window_msec = -1
+	if dead != null and dead.get_ready_state() != WebSocketPeer.STATE_CLOSED:
+		dead.close()
+	_fail_pending("connection lost")
+	var was_connected := _state == STATE_CONNECTED
+	_state = STATE_IDLE
+	if was_connected:
+		disconnected.emit(code, reason)
+	if not _intentional_close and _config != null and _config.auto_reconnect and was_connected:
+		_attempt_reconnect()
+
+
+func _fail_pending(message: String) -> void:
+	for p in _pending:
+		p["slot"]["result"] = {"error": message}
+		p["slot"]["done"] = true
+	_pending.clear()
 
 
 # ── Engine.IO / Socket.IO framing ──
@@ -232,6 +266,9 @@ func _handle_frame(frame: String) -> void:
 		_ws.send_text("3")
 		return
 	if frame.begins_with("0"):
+		var open: Variant = JSON.parse_string(frame.substr(1))
+		if typeof(open) == TYPE_DICTIONARY and open.has("pingInterval") and open.has("pingTimeout"):
+			_ping_window_msec = int(open["pingInterval"]) + int(open["pingTimeout"])
 		var auth := with_user_id({})
 		if not _config.api_key.is_empty():
 			auth["apiKey"] = _config.api_key
@@ -401,7 +438,16 @@ func _attempt_reconnect() -> void:
 func _finish_reconnect() -> void:
 	_resubscribing = true
 	for ch in _channels.values():
-		var result: Dictionary = await (ch as OddSocketsChannel)._resubscribe_async()
+		var result: Dictionary = {}
+		# A resubscribe can fail on a busy worker: try again before giving up,
+		# and keep the channel marked wanted so the next reconnect tries too.
+		for attempt in RESUBSCRIBE_ATTEMPTS:
+			if _ws == null or _ws.get_ready_state() != WebSocketPeer.STATE_OPEN:
+				break
+			result = await (ch as OddSocketsChannel)._resubscribe_async()
+			if not result.has("error"):
+				break
+			await get_tree().create_timer(1.0).timeout
 		if result.has("error"):
 			request_error.emit("subscribe", "resubscribe %s failed: %s" % [
 				(ch as OddSocketsChannel).channel_name, str(result["error"])])

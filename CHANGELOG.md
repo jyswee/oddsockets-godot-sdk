@@ -53,3 +53,17 @@ can share a room.
 - `connect_async()` returns the server's refusal reason (for example
   `{"error": "Invalid or expired token"}`) instead of `"connection refused"`,
   as the JS SDK does.
+
+## 2.0.2 — 2026-12-03
+
+- A connection that goes silent with no close (a phone changing networks, a
+  NAT timeout) is now detected: when no frame arrives within the ping window
+  the server announces (ping interval + ping timeout), the client drops the
+  socket, reconnects and resubscribes. Before, it stayed "connected" and
+  received nothing.
+- Requests still waiting when a socket is lost fail at once with
+  `"connection lost"` instead of catching a reply meant for the next socket.
+- A failed resubscribe after a reconnect is retried (3 attempts) and the
+  channel stays wanted, so the next reconnect tries again.
+- tests/silent_drop.gd: stops the socket with no close and proves recovery
+  and delivery.

@@ -151,9 +151,8 @@ func _apply_presence_change(data: Dictionary) -> void:
 func _resubscribe_async() -> Dictionary:
 	if not _is_subscribed:
 		return {}
-	var result := await _client.request_async("subscribe",
+	# On failure the channel stays wanted (_is_subscribed), so the client
+	# retries now and on the next reconnect instead of silently dropping it.
+	return await _client.request_async("subscribe",
 		_client.with_user_id({"channel": channel_name, "options": _last_options}),
 		"subscribed", "channel", channel_name)
-	if result.has("error"):
-		_is_subscribed = false
-	return result
