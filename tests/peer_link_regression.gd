@@ -165,6 +165,19 @@ func _run() -> void:
 		_check(x_rel.has("{\"hello\":\"from-js\"}"), "cross-SDK: JSON from JS arrives as its UTF-8 text", str(x_rel.filter(func(x): return not x.begins_with("echo"))))
 		await _wait(1.0)
 		print("  cross-SDK unreliable echoes: %d/20" % x_unrel.filter(func(x): return x.begins_with("echo:g-u")).size())
+		# The Godot side's connection dies with no goodbye: whichever side leads,
+		# both start over (reset) and the link comes back direct.
+		var tx := Time.get_ticks_msec()
+		lx._pc.close()
+		await _until(func(): return lx.path == "channel", 30.0)
+		await _until(func(): return lx.path == "direct", 40.0)
+		_check(lx.path == "direct", "cross-SDK: link comes back direct after the Godot side drops",
+			"%s after %d ms" % [lx.path, Time.get_ticks_msec() - tx])
+		print("  cross-SDK recovery after %d ms" % (Time.get_ticks_msec() - tx))
+		x_rel.clear()
+		lx.send_reliable("after-reset".to_utf8_buffer())
+		await _until(func(): return x_rel.has("echo:after-reset"), 5.0)
+		_check(x_rel.has("echo:after-reset"), "cross-SDK: data flows after the reset", str(x_rel))
 		lx.send_reliable("bye-now".to_utf8_buffer())
 		await _wait(1.0)
 		lx.close()

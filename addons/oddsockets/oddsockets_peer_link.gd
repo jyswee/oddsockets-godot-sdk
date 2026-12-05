@@ -230,10 +230,16 @@ func _on_description(d) -> void:
 		var collision := _making_offer or not stable
 		if collision and not _polite():
 			return  # the other side yields
-		if collision or _has_remote:
-			# Yielding on a collision, or an offer on an existing link (the other
-			# side restarted): Godot can't roll back or restart, so take the
-			# offer on a fresh connection.
+		if _has_remote:
+			# An offer on a link that was already set up: the other side is
+			# restarting it. Godot can't restart ICE, and answering on a fresh
+			# connection would change the security fingerprint under the other
+			# side's existing one, so both start over: reset, then offer.
+			_reset_and_offer()
+			return
+		if collision:
+			# Yielding on a collision: Godot can't roll back, so take the offer on
+			# a fresh connection.
 			if not _make_pc():
 				return
 		_pc.set_remote_description("offer", sdp)  # the answer arrives as session_description_created
