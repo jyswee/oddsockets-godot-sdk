@@ -99,9 +99,9 @@ func _start_async(options: Dictionary) -> void:
 		_shutdown("relay-only not supported")
 		return
 	if options.has("ice_servers"):
-		_ice_servers = options["ice_servers"]
+		_ice_servers = _usable_ice_servers(options["ice_servers"])
 	else:
-		_ice_servers = await _peers._resolve_ice_servers_async(channel)
+		_ice_servers = _usable_ice_servers(await _peers._resolve_ice_servers_async(channel))
 	if _closed:
 		return
 	if not _make_pc():
@@ -109,6 +109,27 @@ func _start_async(options: Dictionary) -> void:
 	_ready = true
 	if not _incoming:
 		_offer()
+
+
+# Godot's WebRTC extension relays over UDP only: TURN over TCP or TLS would only
+# log warnings and fail logins, so keep STUN and UDP TURN URLs.
+static func _usable_ice_servers(servers: Array) -> Array:
+	var usable := []
+	for s in servers:
+		if typeof(s) != TYPE_DICTIONARY:
+			continue
+		var urls = s.get("urls", [])
+		var kept := []
+		for u in (urls if typeof(urls) == TYPE_ARRAY else [urls]):
+			var url := str(u)
+			if url.begins_with("stun:") or (url.begins_with("turn:") and not url.contains("transport=tcp")):
+				kept.append(url)
+		if kept.is_empty():
+			continue
+		var entry: Dictionary = s.duplicate()
+		entry["urls"] = kept
+		usable.append(entry)
+	return usable
 
 
 # A fresh connection with both lanes. Events from an older one are ignored by

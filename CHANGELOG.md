@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.1.1 — 2026-12-05
+
+- Peer links: only STUN and UDP relay addresses are handed to Godot's WebRTC extension,
+  which relays over UDP only. Before, every TCP/TLS relay address logged a warning;
+  relayed links themselves were unaffected.
+
 ## 2.1.0 — 2026-12-05
 
 - Peer links: `client.peers().open_async(channel, user_id)` opens a direct link to
