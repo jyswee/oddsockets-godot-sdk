@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.1.0 — 2026-12-05
+
+- Peer links: `client.peers().open_async(channel, user_id)` opens a direct link to
+  another player in a channel, with an unreliable and a reliable lane, a relay when no
+  direct path forms, and delivery through OddSockets until the link is up. Works with
+  players on the OddSockets JS and Unity SDKs. Needs Godot's official WebRTC extension
+  (`webrtc-native`) on desktop and mobile; web exports use the browser.
+- `client.emit_with_ack_async(event, payload)` and `client.connection_id`.
+- Verified with tests/peer_link_regression.gd (Godot<->Godot and Godot<->JS, drops,
+  reconnects, stale messages from closed links).
+
 ## 1.0.0 — 2026-10-26
 
 Initial release.

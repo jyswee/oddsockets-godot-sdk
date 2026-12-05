@@ -103,6 +103,39 @@ Anything not surfaced as a typed signal arrives on the client's
 `enhanced_event(event_name, data)` signal, and `client.emit_async(event, payload)`
 sends custom events.
 
+## Peer Links (direct player-to-player)
+
+For games that need a fast connection between players, open a direct link to another
+player in a channel you both subscribed to. Setup travels over your OddSockets
+connection; game data then flows player to player, or through a relay when no direct
+path forms. Until the link is up, and whenever it drops, data still reaches that one
+player through OddSockets. Works with players on the OddSockets JS and Unity SDKs.
+
+Requires Godot's official WebRTC extension on desktop and mobile:
+[webrtc-native](https://github.com/godotengine/webrtc-native) in `addons/webrtc_native/`.
+Web exports use the browser's WebRTC.
+
+```gdscript
+await client.get_channel("squad-42").subscribe_async()
+
+var link: OddSocketsPeerLink = await client.peers().open_async("squad-42", "player-2")
+client.peers().incoming.connect(func(l): pass)  # links the other player opens
+
+link.path_changed.connect(func(p): print("path: ", p))  # channel | direct | closed
+link.unreliable.connect(func(data: PackedByteArray): pass)  # positions
+link.reliable.connect(func(data: PackedByteArray): pass)    # events
+
+link.send_unreliable(position_bytes)
+link.send_reliable(event_bytes)
+link.close()
+```
+
+- Every player needs its own `user_id`.
+- Data on a link does not count as messages; data sent while the path is `channel`
+  does, and each such message is limited to 16 KB.
+- Godot's WebRTC extension reports no stats, so `round_trip_ms` stays -1 and a relayed
+  link shows as `direct`; relay-only mode is not available on Godot.
+
 ## Token Auth
 
 Player devices should not carry your API key. Exchange a short-lived token
