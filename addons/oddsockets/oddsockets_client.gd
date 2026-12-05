@@ -60,6 +60,13 @@ var _last_frame_msec: int = 0
 # path looks like from the client (no frames, no close). Tests only.
 var _test_stalled_ws: WebSocketPeer = null
 
+## The worker's id for the current connection ("" when not connected). It
+## changes on every reconnect.
+var connection_id: String = ""
+var _acks: Dictionary = {}
+var _ack_next: int = 0
+var _peers = null
+
 enum { STATE_IDLE, STATE_CONNECTING, STATE_CONNECTED }
 
 
@@ -158,6 +165,34 @@ func emit_event(event_name: String, payload: Dictionary) -> void:
 	_ws.send_text("42" + JSON.stringify([event_name, payload]))
 
 
+## Send an event and await the worker's acknowledgement. Returns the answer
+## Dictionary, or `{ "error": String }` (with `"timeout": true` when no answer
+## came in time, `"lost": true` when the connection dropped first).
+func emit_with_ack_async(event_name: String, payload: Dictionary, timeout_seconds: float = 5.0) -> Dictionary:
+	if _ws == null or _ws.get_ready_state() != WebSocketPeer.STATE_OPEN:
+		return {"error": "not connected"}
+	_ack_next += 1
+	var id := _ack_next
+	var slot := {"done": false, "result": {}}
+	_acks[id] = slot
+	_ws.send_text("42%d%s" % [id, JSON.stringify([event_name, payload])])
+	var deadline := Time.get_ticks_msec() + int(timeout_seconds * 1000.0)
+	while not slot["done"]:
+		if Time.get_ticks_msec() > deadline:
+			_acks.erase(id)
+			return {"error": "no answer to %s within %.1f s" % [event_name, timeout_seconds], "timeout": true}
+		await get_tree().process_frame
+	return slot["result"]
+
+
+## Direct links between players in channels (needs the webrtc-native
+## extension on desktop and mobile; web exports use the browser's WebRTC).
+func peers() -> OddSocketsPeers:
+	if _peers == null:
+		_peers = OddSocketsPeers.new(self)
+	return _peers
+
+
 ## Unity-parity alias for [method emit_event].
 func emit_async(event_name: String, payload: Dictionary) -> void:
 	emit_event(event_name, payload)
@@ -209,6 +244,9 @@ func request_async(send_event: String, payload: Dictionary, success_event: Strin
 
 
 func _process(_delta: float) -> void:
+	# Links run player to player, so they keep going while the socket is down.
+	if _peers != null:
+		_peers._poll()
 	if _ws == null:
 		return
 	if _ping_window_msec > 0 and Time.get_ticks_msec() - _last_frame_msec > _ping_window_msec:
@@ -256,6 +294,11 @@ func _fail_pending(message: String) -> void:
 		p["slot"]["result"] = {"error": message}
 		p["slot"]["done"] = true
 	_pending.clear()
+	for slot in _acks.values():
+		slot["result"] = {"error": message, "lost": true}
+		slot["done"] = true
+	_acks.clear()
+	connection_id = ""
 
 
 # ── Engine.IO / Socket.IO framing ──
@@ -285,6 +328,8 @@ func _handle_frame(frame: String) -> void:
 		connection_error.emit("authentication refused: %s" % detail)
 		return
 	if frame.begins_with("40"):
+		var ack: Variant = JSON.parse_string(frame.substr(2)) if frame.length() > 2 else null
+		connection_id = str(ack.get("sid", "")) if typeof(ack) == TYPE_DICTIONARY else ""
 		_reconnect_attempts = 0
 		_schedule_token_refresh()
 		if _has_connected:
@@ -293,6 +338,17 @@ func _handle_frame(frame: String) -> void:
 			_has_connected = true
 			_state = STATE_CONNECTED
 			connected.emit()
+		return
+	# "43<id>[answer]": the acknowledgement of an emit_with_ack_async call.
+	if frame.begins_with("43"):
+		var bracket := frame.find("[")
+		var id := int(frame.substr(2, bracket - 2)) if bracket > 2 else -1
+		if _acks.has(id):
+			var answer: Variant = JSON.parse_string(frame.substr(bracket))
+			var slot: Dictionary = _acks[id]
+			_acks.erase(id)
+			slot["result"] = answer[0] if typeof(answer) == TYPE_ARRAY and not (answer as Array).is_empty() and typeof(answer[0]) == TYPE_DICTIONARY else {}
+			slot["done"] = true
 		return
 	if not frame.begins_with("42"):
 		return
@@ -323,6 +379,11 @@ func _dispatch(event_name: String, data: Dictionary) -> void:
 
 	if event_name == "error":
 		request_error.emit(str(data.get("event", "")), str(data.get("message", "")))
+		return
+
+	if event_name == "peer_signal":
+		if _peers != null or str(data.get("data", {}).get("k", "")) != "bye":
+			peers()._on_signal(data)
 		return
 
 	# Channel-scoped events route to the channel wrapper.
