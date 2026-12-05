@@ -97,9 +97,31 @@ func _run() -> void:
 	var c_closed := []
 	if incoming_box.size() == 1:
 		(incoming_box[0] as OddSocketsPeerLink).closed.connect(func(r): c_closed.append(r))
+	var old_sid := lc._sid
 	lc.close()
 	await _until(func(): return c_closed.size() == 1, 5.0)
 	_check(c_closed == ["closed by the other player"], "b sees c close", str(c_closed))
+
+	# ── a late message from c's CLOSED link must not land in c's next link ──
+	var lc2: OddSocketsPeerLink = await c.peers().open_async(ch_name, B)
+	await _until(func(): return lc2.path == "direct" and b.peers().get_link(ch_name, C) != null and b.peers().get_link(ch_name, C).path == "direct", 15.0)
+	var inc2: OddSocketsPeerLink = b.peers().get_link(ch_name, C)
+	var stale_errors: Array[String] = []
+	lc2.link_error.connect(func(m): stale_errors.append("c: " + m))
+	if inc2 != null:
+		inc2.link_error.connect(func(m): stale_errors.append("b: " + m))
+	await c.emit_with_ack_async("peer_signal", {"channel": ch_name, "to": B,
+		"data": {"k": "reset", "s": old_sid}})
+	await _wait(3.0)
+	var still: Array[String] = []
+	lc2.reliable.connect(func(d): still.append(d.get_string_from_utf8()))
+	if inc2 != null:
+		inc2.send_reliable("still-here".to_utf8_buffer())
+	await _until(func(): return still.has("still-here"), 5.0)
+	_check(lc2.path == "direct" and inc2 != null and inc2.path == "direct" and stale_errors.is_empty() and still.has("still-here"),
+		"a stale reset from a closed link leaves the new link alone", "%s/%s %s %s" % [lc2.path, inc2.path if inc2 else "none", str(stale_errors), str(still)])
+	lc2.close()
+	await _wait(0.5)
 
 	# ── a's server connection drops; the link is player to player ──
 	var old_conn := a.connection_id

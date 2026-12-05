@@ -17,6 +17,9 @@ var default_options: Dictionary = {}
 var _client: OddSocketsClient
 var _links: Dictionary = {}
 var _ice_unsupported := false
+# Ids of links that have closed: their late messages are dropped so they can't
+# land in a newer link between the same two players.
+var _dead_sids: Array[String] = []
 
 
 func _init(client: OddSocketsClient) -> void:
@@ -44,6 +47,14 @@ func get_link(channel: String, user_id: String) -> OddSocketsPeerLink:
 	return _links.get(_key(channel, user_id))
 
 
+func _retire(sid: String) -> void:
+	if sid.is_empty() or _dead_sids.has(sid):
+		return
+	_dead_sids.append(sid)
+	if _dead_sids.size() > 256:
+		_dead_sids.pop_front()
+
+
 func _remove(link: OddSocketsPeerLink) -> void:
 	var key := _key(link.channel, link.user_id)
 	if _links.get(key) == link:
@@ -66,6 +77,9 @@ func _on_signal(signal_data: Dictionary) -> void:
 	# Addressed to another of this player's connections.
 	var to_conn = signal_data.get("toConn")
 	if to_conn != null and str(to_conn) != "" and str(to_conn) != _client.connection_id:
+		return
+	var sid := str(signal_data.get("data", {}).get("s", ""))
+	if not sid.is_empty() and _dead_sids.has(sid):
 		return
 	var channel := str(signal_data.get("channel", ""))
 	var from := str(signal_data.get("from", ""))

@@ -42,6 +42,10 @@ var _pc: WebRTCPeerConnection
 var _lanes: Array = [null, null]
 var _gen := 0
 var _remote_conn := ""
+# Ids of this link and of the other player's link: messages of a link that has
+# since closed must not land in the next one between the same players.
+var _sid := "%08x" % (randi() & 0x7fffffff)
+var _remote_sid := ""
 var _making_offer := false
 var _has_remote := false
 var _held_candidates: Array = []
@@ -50,6 +54,13 @@ var _reliable_queue: Array = []
 var _reliable_busy := false
 var _resets := 0
 var _down_since_msec := -1
+# This side sent a reset and is offering; cleared once an answer lands.
+var _reset_pending := false
+# A reset and the offer after it carry one reset id: messages can arrive out of
+# order, so whichever arrives first applies the reset and the other is a no-op.
+var _offer_reset_id := ""
+var _last_reset_id := ""
+var _trace := OS.get_environment("ODDSOCKETS_PEER_TRACE") == "1"
 var _local_ufrag := ""
 var _remote_ufrag := ""
 
@@ -147,8 +158,11 @@ func _reset_and_offer() -> void:
 	if _closed or _resets >= MAX_RESETS:
 		return
 	_resets += 1
-	_send_signal({"k": "reset"})
+	var rid := "%08x" % (randi() & 0x7fffffff)
+	_send_signal({"k": "reset", "r": rid})
 	if _make_pc():
+		_reset_pending = true
+		_offer_reset_id = rid
 		_offer()
 
 
@@ -157,9 +171,13 @@ func _on_local_description(type: String, sdp: String, gen: int) -> void:
 		return
 	_pc.set_local_description(type, sdp)
 	_local_ufrag = _ufrag_of(sdp)
+	var env := {"k": "desc", "d": {"type": type, "sdp": sdp}}
 	if type == "offer":
 		_making_offer = false
-	_send_signal({"k": "desc", "d": {"type": type, "sdp": sdp}})
+		if not _offer_reset_id.is_empty():
+			env["r"] = _offer_reset_id
+			_offer_reset_id = ""
+	_send_signal(env)
 
 
 func _on_local_candidate(media: String, index: int, name: String, gen: int) -> void:
@@ -178,6 +196,10 @@ func _process_signal(signal_data: Dictionary) -> void:
 	var msg = signal_data.get("data")
 	if typeof(msg) != TYPE_DICTIONARY:
 		return
+	if _trace:
+		print("[peer %s->%s] IN %s%s %s pending=%s" % [_client._config.user_id, user_id, msg.get("k"),
+			(":" + str(msg["d"].get("type", ""))) if typeof(msg.get("d")) == TYPE_DICTIONARY and msg["d"].has("type") else "",
+			_state_str(), _reset_pending])
 	var kind := str(msg.get("k", ""))
 	var from_conn := str(signal_data.get("fromConn", ""))
 	var d = msg.get("d")
@@ -190,9 +212,20 @@ func _process_signal(signal_data: Dictionary) -> void:
 		_remote_conn = from_conn
 	elif from_conn != _remote_conn:
 		return
+	var msg_sid := str(msg.get("s", ""))
+	if not msg_sid.is_empty():
+		if _remote_sid.is_empty() or rebinds:
+			_remote_sid = msg_sid
+		elif msg_sid != _remote_sid:
+			return
 
 	match kind:
 		"desc":
+			var rid := str(msg.get("r", ""))
+			if not rid.is_empty() and rid != _last_reset_id:
+				# The offer of a reset that hasn't arrived yet: apply the reset now.
+				if not _apply_reset(rid):
+					return
 			_on_description(d)
 		"cand":
 			if typeof(d) != TYPE_DICTIONARY or str(d.get("candidate", "")).is_empty():
@@ -211,13 +244,27 @@ func _process_signal(signal_data: Dictionary) -> void:
 				bytes = JSON.stringify(msg.get("d")).to_utf8_buffer()
 			_deliver(lane, bytes)
 		"reset":
-			# The other player started over and will offer; wait for it.
-			_make_pc()
+			var rid := str(msg.get("r", ""))
+			if not rid.is_empty() and rid == _last_reset_id:
+				return  # already applied by its offer
+			_apply_reset(rid)
 		"conn":
 			if not _is_linked() and _polite():
 				_reset_and_offer()
 		"bye":
 			_shutdown("closed by the other player")
+
+
+# The other player started over and will offer: drop this connection and wait.
+# When both reset at once the polite side yields and the other keeps its own
+# offer (the same rule as for crossing offers). Returns false when ignored.
+func _apply_reset(rid: String) -> bool:
+	if _reset_pending and not _polite():
+		return false
+	_last_reset_id = rid
+	_make_pc()
+	_reset_pending = false
+	return true
 
 
 func _on_description(d) -> void:
@@ -226,6 +273,10 @@ func _on_description(d) -> void:
 	var type := str(d.get("type", ""))
 	var sdp := str(d.get("sdp", ""))
 	if type == "offer":
+		# This side reset and is offering on a fresh connection; the other side
+		# follows the reset, so an offer it sent before seeing it is stale.
+		if _reset_pending:
+			return
 		var stable := _pc.get_signaling_state() == WebRTCPeerConnection.SIGNALING_STATE_STABLE
 		var collision := _making_offer or not stable
 		if collision and not _polite():
@@ -250,6 +301,7 @@ func _on_description(d) -> void:
 		if _pc.get_signaling_state() != WebRTCPeerConnection.SIGNALING_STATE_HAVE_LOCAL_OFFER:
 			return
 		_pc.set_remote_description("answer", sdp)
+		_reset_pending = false
 		_remote_ufrag = _ufrag_of(sdp)
 		_has_remote = true
 		_flush_candidates()
@@ -326,7 +378,11 @@ func _poll() -> void:
 		# side starts over (the other side follows its reset).
 		if _down_since_msec < 0:
 			_down_since_msec = Time.get_ticks_msec()
-		elif Time.get_ticks_msec() - _down_since_msec > DISCONNECT_GRACE_MSEC and _polite():
+		elif Time.get_ticks_msec() - _down_since_msec > DISCONNECT_GRACE_MSEC \
+				and (_polite() or state == WebRTCPeerConnection.STATE_CLOSED):
+			# A connection closed under this link is known only here, so this side
+			# starts over whichever side is polite; the other may take much longer
+			# to notice the link is dead.
 			_reset_and_offer()
 	_set_path("direct" if _is_linked() else "channel")
 
@@ -373,11 +429,22 @@ func _pump_reliable() -> void:
 	_reliable_busy = false
 
 
+func _state_str() -> String:
+	if _pc == null:
+		return "nopc"
+	return "sig%d/conn%d/polite=%s" % [_pc.get_signaling_state(), _pc.get_connection_state(), _polite()]
+
+
 func _send_signal(env: Dictionary) -> void:
+	if _trace and env["k"] != "cand":
+		print("[peer %s->%s] OUT %s%s %s" % [_client._config.user_id, user_id, env["k"],
+			(":" + str(env["d"].get("type", ""))) if env.has("d") and typeof(env["d"]) == TYPE_DICTIONARY and env["d"].has("type") else "", _state_str()])
 	if not _client.is_client_connected():
 		if env["k"] == "msg":
 			link_error.emit("peer_signal (msg): not connected")
 		return
+	env = env.duplicate()
+	env["s"] = _sid
 	var body := {"channel": channel, "to": user_id, "data": env}
 	if not _remote_conn.is_empty():
 		body["toConn"] = _remote_conn
@@ -411,6 +478,7 @@ func _shutdown(reason: String) -> void:
 	_closed = true
 	_drop_pc()
 	_peers._remove(self)
+	_peers._retire(_remote_sid)
 	path = "closed"
 	path_changed.emit("closed")
 	closed.emit(reason)
